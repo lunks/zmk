@@ -48,6 +48,57 @@ static bool is_connected = false;
 
 static bool is_bonded = false;
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_MULTI_CENTRAL)
+/*
+ * More than one central (e.g. the left half and a dongle, one at a time). Directed
+ * advertising only reaches one address, so:
+ *  - fewer bonds than BT_MAX_PAIRED: open undirected advertising (a new central can pair)
+ *  - all bond slots used: undirected advertising, connections limited to the bonded
+ *    centrals by the filter accept list
+ */
+struct bond_list {
+    bt_addr_le_t addrs[CONFIG_BT_MAX_PAIRED];
+    size_t count;
+};
+
+static void collect_bond(const struct bt_bond_info *info, void *user_data) {
+    struct bond_list *list = (struct bond_list *)user_data;
+
+    if (list->count < ARRAY_SIZE(list->addrs)) {
+        bt_addr_le_copy(&list->addrs[list->count++], &info->addr);
+    }
+}
+
+static int start_advertising(bool low_duty) {
+    struct bond_list bonds = {0};
+    uint32_t options = BT_LE_ADV_OPT_CONN;
+
+    bt_foreach_bond(BT_ID_DEFAULT, collect_bond, &bonds);
+    is_bonded = bonds.count > 0;
+
+    if (bonds.count >= CONFIG_BT_MAX_PAIRED) {
+        int err = bt_le_filter_accept_list_clear();
+
+        for (size_t i = 0; err == 0 && i < bonds.count; i++) {
+            err = bt_le_filter_accept_list_add(&bonds.addrs[i]);
+        }
+        if (err) {
+            LOG_ERR("Failed to set the filter accept list (%d)", err);
+            return err;
+        }
+        options |= BT_LE_ADV_OPT_FILTER_CONN;
+    }
+
+    struct bt_le_adv_param param = BT_LE_ADV_PARAM_INIT(options, BT_GAP_ADV_FAST_INT_MIN_2,
+                                                         BT_GAP_ADV_FAST_INT_MAX_2, NULL);
+    if (low_duty) {
+        param.interval_min = BT_GAP_ADV_SLOW_INT_MIN;
+        param.interval_max = BT_GAP_ADV_SLOW_INT_MAX;
+    }
+
+    return bt_le_adv_start(&param, zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);
+}
+#else
 static void each_bond(const struct bt_bond_info *info, void *user_data) {
     bt_addr_le_t *addr = (bt_addr_le_t *)user_data;
 
@@ -71,21 +122,51 @@ static int start_advertising(bool low_duty) {
         return bt_le_adv_start(BT_LE_ADV_CONN_FAST_2, zmk_ble_ad, ARRAY_SIZE(zmk_ble_ad), NULL, 0);
     }
 };
+#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_MULTI_CENTRAL)
 
 static bool low_duty_advertising = false;
 static bool enabled = false;
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_MULTI_CENTRAL)
+/* Undirected advertising never times out on its own: drop to the slow interval later */
+static void slow_advertising_cb(struct k_work *work) {
+    if (!enabled || is_connected) {
+        return;
+    }
+    bt_le_adv_stop();
+    low_duty_advertising = true;
+    const int err = start_advertising(true);
+    if (err < 0) {
+        LOG_ERR("Failed to start slow advertising (%d)", err);
+    }
+}
+
+K_WORK_DELAYABLE_DEFINE(slow_advertising_work, slow_advertising_cb);
+#endif
 
 static void advertising_cb(struct k_work *work) {
     const int err = start_advertising(low_duty_advertising);
     if (err < 0) {
         LOG_ERR("Failed to start advertising (%d)", err);
     }
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_MULTI_CENTRAL)
+    else if (!low_duty_advertising) {
+        k_work_reschedule(&slow_advertising_work,
+                          K_MSEC(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_FAST_ADV_MS));
+    }
+#endif
 }
 
 K_WORK_DEFINE(advertising_work, advertising_cb);
 
 static void connected(struct bt_conn *conn, uint8_t err) {
     is_connected = (err == 0);
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_PERIPHERAL_MULTI_CENTRAL)
+    if (is_connected) {
+        k_work_cancel_delayable(&slow_advertising_work);
+    }
+#endif
 
     raise_zmk_split_peripheral_status_changed(
         (struct zmk_split_peripheral_status_changed){.connected = is_connected});

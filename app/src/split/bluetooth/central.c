@@ -794,8 +794,45 @@ static int stop_scanning(void) {
     return 0;
 }
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_HOLD_ON_LEAVE)
+/*
+ * A half that disconnects with REMOTE_POWER_OFF is leaving to be the central itself
+ * (dual mode). Release the other halves and leave them alone until that half comes
+ * back, so it can take them. Persisted: survives a dongle reboot/replug.
+ */
+static bt_addr_le_t hold_addr;
+static bool hold_active;
+
+static void hold_save(void) {
+#if IS_ENABLED(CONFIG_SETTINGS)
+    if (hold_active) {
+        settings_save_one("ble_central/hold", &hold_addr, sizeof(hold_addr));
+    } else {
+        settings_delete("ble_central/hold");
+    }
+#endif
+}
+
+static void hold_release_other(struct bt_conn *conn, void *data) {
+    struct bt_conn_info info;
+
+    if (conn != (struct bt_conn *)data && bt_conn_get_info(conn, &info) == 0 &&
+        info.role == BT_CONN_ROLE_CENTRAL && info.state == BT_CONN_STATE_CONNECTED &&
+        peripheral_slot_index_for_conn(conn) >= 0) {
+        bt_conn_disconnect(conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+    }
+}
+#endif // IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_HOLD_ON_LEAVE)
+
 static bool split_central_eir_found(const bt_addr_le_t *addr) {
     LOG_DBG("Found the split service");
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_HOLD_ON_LEAVE)
+    if (hold_active && bt_addr_le_cmp(addr, &hold_addr) != 0) {
+        LOG_DBG("Hold: waiting for the half that left first");
+        return false;
+    }
+#endif
 
     // Reserve peripheral slot. Once the central has bonded to its peripherals,
     // the peripheral MAC addresses will be validated internally and the slot
@@ -943,6 +980,14 @@ static void split_central_connected(struct bt_conn *conn, uint8_t conn_err) {
 
     LOG_DBG("Connected: %s", addr);
 
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_HOLD_ON_LEAVE)
+    if (hold_active && bt_addr_le_cmp(bt_conn_get_dst(conn), &hold_addr) == 0) {
+        LOG_INF("Hold: the half that left is back, accepting the others again");
+        hold_active = false;
+        hold_save();
+    }
+#endif
+
     confirm_peripheral_slot_conn(conn);
     split_central_process_connection(conn);
     k_work_submit(&notify_status_work);
@@ -955,6 +1000,18 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
     LOG_DBG("Disconnected: %s (reason %d)", addr, reason);
+
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_HOLD_ON_LEAVE)
+    struct bt_conn_info hold_info;
+    if (reason == BT_HCI_ERR_REMOTE_POWER_OFF && peripheral_slot_index_for_conn(conn) >= 0 &&
+        bt_conn_get_info(conn, &hold_info) == 0 && hold_info.role == BT_CONN_ROLE_CENTRAL) {
+        LOG_INF("Hold: %s left to be the central, releasing the other halves", addr);
+        bt_addr_le_copy(&hold_addr, bt_conn_get_dst(conn));
+        hold_active = true;
+        hold_save();
+        bt_conn_foreach(BT_CONN_TYPE_LE, hold_release_other, conn);
+    }
+#endif
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
     struct peripheral_event_wrapper ev = {
@@ -1133,6 +1190,14 @@ static bool settings_loaded = false;
 
 static int central_ble_handle_set(const char *name, size_t len, settings_read_cb read_cb,
                                   void *cb_arg) {
+#if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_HOLD_ON_LEAVE)
+    const char *next;
+    if (settings_name_steq(name, "hold", &next) && !next && len == sizeof(hold_addr)) {
+        int err = read_cb(cb_arg, &hold_addr, sizeof(hold_addr));
+        hold_active = err == sizeof(hold_addr);
+        return err < 0 ? err : 0;
+    }
+#endif
     return 0;
 }
 

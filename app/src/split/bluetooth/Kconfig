@@ -30,6 +30,14 @@ if ZMK_SPLIT_ROLE_CENTRAL
 config ZMK_SPLIT_BLE_CENTRAL_PERIPHERALS
     int "Number of peripherals that will connect to the central."
 
+config ZMK_SPLIT_BLE_CENTRAL_HOLD_ON_LEAVE
+    bool "Release the other halves when one leaves with REMOTE_POWER_OFF"
+    help
+      For a dongle whose left half can also be the central (dual mode). That half
+      disconnects with REMOTE_POWER_OFF before rebooting as a central; the dongle then
+      drops the other halves and ignores them until that half reconnects, so the half
+      can take them over. Persisted across dongle reboots.
+
 menuconfig ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING
     bool "Fetch Peripheral Battery Level Info"
     help
@@ -85,6 +93,19 @@ config ZMK_SPLIT_BLE_PERIPHERAL_STACK_SIZE
 config ZMK_SPLIT_BLE_PERIPHERAL_PRIORITY
     int "BLE split peripheral notify thread priority"
     default 5
+
+config ZMK_SPLIT_BLE_PERIPHERAL_MULTI_CENTRAL
+    bool "Peripheral accepts any of its bonded centrals (e.g. a half or a dongle)"
+    select BT_FILTER_ACCEPT_LIST
+    help
+      Undirected advertising instead of directed: open while bond slots are free, then
+      limited to the bonded centrals by the filter accept list. Set BT_MAX_PAIRED to the
+      number of centrals (2 for half + dongle). BT_MAX_CONN stays 1: one central at a time.
+
+config ZMK_SPLIT_BLE_PERIPHERAL_FAST_ADV_MS
+    int "Fast advertising duration before the slow interval (multi central)"
+    default 30000
+    depends on ZMK_SPLIT_BLE_PERIPHERAL_MULTI_CENTRAL
 
 config ZMK_SPLIT_BLE_PERIPHERAL_POSITION_QUEUE_SIZE
     int "Max number of key position state events to queue to send to the central"
